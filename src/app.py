@@ -12,6 +12,7 @@ from src.uploaders import Uploader
 from src.status import StatusIndicator
 from src.retention import RetentionManager
 from src.models import SensorReading
+from src.health import backoff_delay, backoff_level, Heartbeat
 
 class Application:
     def __init__(
@@ -26,7 +27,9 @@ class Application:
         upload_offset_seconds: int = 60,
         wifi_check_interval: int = 600,
         log_upload_interval: int = 300,
-        log_file_path: Optional[str] = None
+        log_file_path: Optional[str] = None,
+        heartbeat: Optional[Heartbeat] = None,
+        heartbeat_interval: int = 600,
     ):
         self.sensors = sensors
         self.storage = StorageManager(storage_path)
@@ -39,6 +42,8 @@ class Application:
         self.wifi_check_interval = wifi_check_interval
         self.log_upload_interval = log_upload_interval
         self.log_file_path = log_file_path
+        self.heartbeat = heartbeat
+        self.heartbeat_interval = heartbeat_interval
         self._stop_requested = False
         self.uploaded_files_cache = set()
         
@@ -47,29 +52,55 @@ class Application:
         os.makedirs(self.archive_dir, exist_ok=True)
 
     def collect_data(self, sensor: Sensor):
-        """Task: Read from a specific sensor and save to local storage."""
+        """Task: Read from a specific sensor and save to local storage.
+
+        A failing sensor backs off on its own (src/health.py) — the rest of
+        the device keeps running. The old behaviour (raise after 11 failures
+        so systemd restarts the whole app) took the camera and the healthy
+        sensors down with it.
+        """
+        now = time.time()
+        if now < sensor.retry_at:
+            return
         try:
             logging.info(f"Starting collection for sensor: {sensor.sensor_id}")
             reading = sensor.read_data()
             self.storage.add_reading(reading)
             logging.info(f"Reading from {sensor.sensor_id} saved to local storage.")
-            # Reset error count on success
+            if sensor.error_count:
+                logging.info(f"Sensor {sensor.sensor_id} recovered after {sensor.error_count} failures.")
             sensor.error_count = 0
+            sensor.retry_at = 0.0
+            sensor.last_error = ""
         except Exception as e:
-            # Increment error count
+            prev_level = backoff_level(sensor.error_count)
             sensor.error_count += 1
+            sensor.last_error = str(e)
+            delay = backoff_delay(sensor.error_count, sensor.interval)
+            sensor.retry_at = now + delay - 1   # -1: let the scheduler tick that lands on retry_at run it
             logging.error(f"Data collection failed for {sensor.sensor_id}: {e} (Failure #{sensor.error_count})")
-            
-            # Self-Healing: If stuck for too long (e.g. 10 times = ~10-30 mins depending on interval), restart.
-            if sensor.error_count > 10:
-                msg = f"CRITICAL: Sensor {sensor.sensor_id} failed {sensor.error_count} times consecutively. Force-restarting application to reset hardware."
-                logging.critical(msg)
-                # Raising exception here crashes the scheduler loop, which propagates to main, which exits.
-                # Systemd will then restart the service.
-                raise RuntimeError(msg)
-
+            if backoff_level(sensor.error_count) > prev_level:
+                logging.warning(
+                    f"Sensor {sensor.sensor_id} failed {sensor.error_count} times in a row; "
+                    f"resetting its driver and retrying every {delay // 60} min. Other sensors keep running.")
+                try:
+                    sensor.reset()
+                except Exception as re:
+                    logging.warning(f"Reset of {sensor.sensor_id} failed: {re}")
             if self.status:
                 self.status.signal_error()
+
+    def send_heartbeat(self):
+        """Task: report device health to the ingest API (best-effort)."""
+        if not self.heartbeat:
+            return
+        wifi = None
+        if self.wifi_monitor and hasattr(self.wifi_monitor, "heartbeat_status"):
+            try:
+                wifi = self.wifi_monitor.heartbeat_status()
+            except Exception as e:
+                wifi = {"connected": None, "error": str(e)[:200]}
+        self.heartbeat.beat(self.sensors, self.storage.pending_count(), wifi)
 
     def archive_data(self, readings: List[SensorReading], successful_timestamps: List[str]):
         """Archives successfully uploaded readings to CSV."""
@@ -211,6 +242,13 @@ class Application:
             schedule.every(self.wifi_check_interval).seconds.do(self.run_wifi_check)
             # Run once at startup immediately
             self.run_wifi_check()
+
+        # Heartbeat (device health → admin UI). First one right away so a
+        # restart shows up immediately.
+        if self.heartbeat:
+            logging.info(f"Scheduling heartbeat every {self.heartbeat_interval} seconds.")
+            schedule.every(self.heartbeat_interval).seconds.do(self.send_heartbeat)
+            self.send_heartbeat()
 
         # OFFSET STRATEGY: Wait offset time before scheduling the upload loop
         # Use 1-second increments so SIGTERM / _stop_requested can interrupt.

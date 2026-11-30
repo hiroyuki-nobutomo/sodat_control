@@ -32,6 +32,8 @@ class Sensor(ABC):
         self.sensor_type = sensor_type
         self.interval = interval
         self.error_count = 0  # consecutive failures, managed by Application
+        self.retry_at = 0.0   # time.time() before which Application skips this sensor (back-off)
+        self.last_error = ""
 
     @abstractmethod
     def read_data(self) -> SensorReading:
@@ -40,6 +42,24 @@ class Sensor(ABC):
     @abstractmethod
     def get_measurement_keys(self) -> list[str]:
         """Returns the list of measurement keys this sensor produces."""
+
+    def reset(self) -> None:
+        """Drop driver state so the next read re-initializes the hardware.
+
+        Called by Application when a failing sensor enters a longer back-off
+        (this replaces the old whole-app force-restart). The default closes an
+        I2C bus handle (`self.bus`) and clears `_initialized` when present;
+        sensors that open their device on every read need nothing more.
+        """
+        bus = getattr(self, "bus", None)
+        if bus is not None:
+            try:
+                bus.close()
+            except Exception:
+                pass
+            self.bus = None
+        if hasattr(self, "_initialized"):
+            self._initialized = False
 
     @classmethod
     def from_config(cls, config: dict, *, device_id: str = "Unknown") -> "Sensor":

@@ -634,6 +634,9 @@ class SupabaseIngestUploader(Uploader):
             successful.extend(row_owner)
         return successful
 
+    def send_heartbeat(self, payload: dict) -> dict:
+        return self._post("heartbeat", payload)
+
     def upload_log(self, log_path: str):
         # Logs stay on the Pi (and on Drive while the Sheets uploader runs).
         pass

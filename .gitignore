@@ -43,3 +43,4 @@ arduino/gravity_node/build/
 # Local node_modules from package.json (Vercel installs on deploy)
 node_modules/
 package-lock.json
+BUILD
