@@ -29,15 +29,28 @@
 #     loses the first nudge often enough that a single retry is
 #     not enough.
 #
+#   - Escalation when nudges do not bring the link back (S01, 2026-11-15:
+#     wlan0 stayed down all day; only a reboot recovered it):
+#       stage 2 — after 2 failed nudges in a row, restart NetworkManager
+#                 (or bounce the interface) and reload the driver state;
+#       stage 3 — after REBOOT_AFTER seconds offline in a row, reboot.
+#     Reboot guards: never within REBOOT_AFTER of boot, and at most
+#     MAX_REBOOTS per 24 h (counted in $STATE_DIR) so a dead AP cannot
+#     cause a reboot loop; past the cap the watchdog keeps nudging.
+#
 # Logs go to /var/log/sodat-wlan-keepalive.log. Service runs forever
 # under systemd; restart loop is in the unit file, not here.
 
 set -u
 
-LOG=/var/log/sodat-wlan-keepalive.log
+LOG="${SODAT_WLAN_LOG:-/var/log/sodat-wlan-keepalive.log}"
 IFACE=wlan0
 INTERVAL="${SODAT_WLAN_INTERVAL:-300}"        # seconds between gw pings
 MISS_THRESHOLD="${SODAT_WLAN_MISS_THRESHOLD:-3}"
+REBOOT_AFTER="${SODAT_WLAN_REBOOT_AFTER:-1800}"   # seconds offline before rebooting (0 = never)
+MAX_REBOOTS="${SODAT_WLAN_MAX_REBOOTS:-3}"        # per 24 h
+STATE_DIR="${SODAT_WLAN_STATE_DIR:-/var/lib/sodat-wlan}"
+mkdir -p "$STATE_DIR"
 
 exec >>"$LOG" 2>&1
 
@@ -86,9 +99,51 @@ nudge() {
     return 1
 }
 
-log "starting (interval=${INTERVAL}s threshold=${MISS_THRESHOLD})"
+restart_network() {
+    log "stage 2: restarting network stack"
+    if systemctl is-active --quiet NetworkManager 2>/dev/null; then
+        systemctl restart NetworkManager 2>/dev/null || true
+    elif systemctl is-active --quiet wpa_supplicant 2>/dev/null; then
+        systemctl restart wpa_supplicant 2>/dev/null || true
+    fi
+    ip link set "$IFACE" down 2>/dev/null || true
+    sleep 3
+    ip link set "$IFACE" up 2>/dev/null || true
+    sleep "$NUDGE_SETTLE"
+    disable_power_save
+}
+
+uptime_s() { cut -d. -f1 "${SODAT_WLAN_UPTIME_FILE:-/proc/uptime}"; }
+
+maybe_reboot() {
+    local offline_s=$1 now recent
+    [ "$REBOOT_AFTER" -gt 0 ] || return 0
+    [ "$offline_s" -ge "$REBOOT_AFTER" ] || return 0
+    if [ "$(uptime_s)" -lt "$REBOOT_AFTER" ]; then
+        return 0                                   # just booted; give it time
+    fi
+    now=$(date +%s)
+    touch "$STATE_DIR/reboots"
+    # keep only reboots from the last 24 h
+    awk -v cut=$((now - 86400)) '$1 >= cut' "$STATE_DIR/reboots" > "$STATE_DIR/reboots.tmp" \
+        && mv "$STATE_DIR/reboots.tmp" "$STATE_DIR/reboots"
+    recent=$(wc -l < "$STATE_DIR/reboots")
+    if [ "$recent" -ge "$MAX_REBOOTS" ]; then
+        log "stage 3: offline ${offline_s}s but already rebooted ${recent}x in 24h; not rebooting"
+        return 0
+    fi
+    echo "$now" >> "$STATE_DIR/reboots"
+    log "stage 3: offline ${offline_s}s (>= ${REBOOT_AFTER}s); rebooting ($((recent + 1))/${MAX_REBOOTS} in 24h)"
+    sync
+    systemctl reboot
+}
+
+disable_power_save
+log "starting (interval=${INTERVAL}s threshold=${MISS_THRESHOLD} reboot_after=${REBOOT_AFTER}s max_reboots=${MAX_REBOOTS}/24h power_save=$(iw dev "$IFACE" get power_save 2>/dev/null | awk '{print $NF}'))"
 
 miss=0
+failed_nudges=0
+offline_since=0
 while true; do
     sleep "$INTERVAL"
 
@@ -109,16 +164,39 @@ while true; do
             miss=$((miss + 1))
             log "associated but no default route (miss=$miss)"
         elif ping -c 2 -W 3 "$gw" >/dev/null 2>&1; then
+            if [ "$offline_since" -ne 0 ]; then
+                log "link back after $(( $(date +%s) - offline_since ))s"
+            fi
             miss=0
+            failed_nudges=0
+            offline_since=0
         else
             miss=$((miss + 1))
             log "gw $gw unreachable (miss=$miss)"
         fi
     fi
 
+    if [ "$miss" -gt 0 ] && [ "$offline_since" -eq 0 ]; then
+        offline_since=$(( $(date +%s) - INTERVAL ))  # the check that missed covers the last interval
+    fi
+
     if [ "$miss" -ge "$MISS_THRESHOLD" ]; then
         log "miss=$miss reached threshold; nudging $IFACE"
-        nudge
+        if nudge; then
+            failed_nudges=0
+        else
+            failed_nudges=$((failed_nudges + 1))
+            if [ "$failed_nudges" -ge 2 ]; then
+                restart_network
+                failed_nudges=0
+                miss=0
+                continue          # judge stage 2 on the next check before considering a reboot
+            fi
+        fi
         miss=0
+    fi
+
+    if [ "$offline_since" -ne 0 ]; then
+        maybe_reboot $(( $(date +%s) - offline_since ))
     fi
 done

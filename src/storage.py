@@ -53,6 +53,15 @@ class StorageManager:
             logging.error(f"Failed to add reading to storage: {e}")
             raise
 
+    def pending_count(self) -> int:
+        """Number of readings still waiting to be uploaded."""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                return conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
+        except sqlite3.Error as e:
+            logging.error(f"Failed to count pending readings: {e}")
+            return -1
+
     def get_pending_readings(self, limit: int = 100) -> List[SensorReading]:
         """Retrieves a list of readings that haven't been uploaded yet."""
         readings = []

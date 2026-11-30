@@ -70,6 +70,10 @@ uploader:
   log_interval_seconds: 600
   offset_seconds: 300
 wifi_monitor_interval_seconds: 600
+
+# Device health sent to the ingest API (needs uploader.ingest_url / ingest_token).
+# The admin UI shows the last one per device.
+heartbeat_interval_seconds: 600
 storage:
   db_path: data/sensor/sensor_data.db
   retention:

@@ -292,6 +292,28 @@ cd ~/sensor_sfc
 
 Supabase への書き込みに失敗しても、スプレッドシートへの書き込みは止まらない。取りこぼした分は、sodat-matching の複製処理（sync-sheets）がスプレッドシートから補う。
 
+### 版3で変わったこと（2026-11-30）
+
+1. **Wi-Fi の自己復旧**（`scripts/wlan-keepalive.sh`・root で常駐）
+   - 5分ごとに接続と既定ゲートウェイへの到達を確かめる。15分つながらなければ再接続を試す
+   - 再接続が2回続けて失敗したら、ネットワークの仕組みと無線の装置を再起動する
+   - 30分つながらなければ Pi を再起動する。起動から30分以内と、24時間で3回を超える再起動はしない
+   - 省電力は毎回切る。記録は `/var/log/sodat-wlan-keepalive.log`
+2. **センサー故障の扱い**：アプリ全体の強制再起動をやめた。失敗したセンサーだけ、3回続けて失敗したら5分ごと、
+   6回続けて失敗したら30分ごとに読みに行き、そのたびに装置の接続をつなぎ直す。他のセンサーとカメラは止まらない
+3. **稼働の通知**：10分ごと（`heartbeat_interval_seconds`）に、版・Wi-Fi の強さ・故障中のセンサー・未送信の件数・
+   空き容量を受付API へ送る。SSID は送らない。受付の設定（`ingest_url`・`ingest_token`）が無いときは送らない
+4. **版の記録**：起動時にログへ `Program version: 3+<コミット>` を書き、稼働の通知にも付ける
+
+更新後は次を確かめる。
+
+```bash
+systemctl is-active sodat-wlan-keepalive        # active
+iw wlan0 get power_save                         # Power save: off
+cat ~/sensor_sfc/VERSION ~/sensor_sfc/BUILD     # 3 と コミット
+grep -E "Program version|Heartbeat" ~/sensor_sfc/log/app.log | tail -3
+```
+
 ---
 
 ## ⚠️ ハードウェアに関する注意: Arduino UNO R4

@@ -10,6 +10,7 @@ from src.uploaders import MockUploader, GoogleSheetsUploader, SupabaseIngestUplo
 from src.app import Application
 from src.status import StatusIndicator
 from src.retention import RetentionManager
+from src.health import Heartbeat, program_version
 
 def main():
     # 1. Load Configuration
@@ -31,7 +32,9 @@ def main():
     setup_logging(level=log_level, log_file=log_file)
     
     logging.info("--- Starting Sensor SFC Application ---")
+    version = program_version()
     logging.info(f"Device ID: {device_id}")
+    logging.info(f"Program version: {version}")
     logging.info(f"Logging to: {log_file}")
     
     # 3. Initialize Status Indicator
@@ -79,10 +82,12 @@ def main():
     # Supabase (sodat-matching) ingest. While Sheets is still the primary
     # store (transition period, sodat-matching ADR 0024) it runs alongside as
     # a best-effort secondary; with uploader.type: Supabase it runs alone.
+    heartbeat = None
     ingest_url = cm.get("uploader.ingest_url")
     ingest_token = cm.get("uploader.ingest_token")
     if ingest_url and ingest_token:
         ingest = SupabaseIngestUploader(ingest_url, ingest_token, device_id=device_id)
+        heartbeat = Heartbeat(device_id, ingest.send_heartbeat, version)
         uploader = ingest if uploader is None else TeeUploader(primary=uploader, secondary=ingest)
         logging.info(f"Supabase ingest enabled ({ingest_url}).")
     elif uploader is None:
@@ -122,7 +127,9 @@ def main():
         upload_offset_seconds=cm.get("uploader.offset_seconds", 300),
         wifi_check_interval=wifi_check_interval,
         log_upload_interval=log_upload_interval,
-        log_file_path=log_file
+        log_file_path=log_file,
+        heartbeat=heartbeat,
+        heartbeat_interval=cm.get("heartbeat_interval_seconds", 600),
     )
     
     app.run()

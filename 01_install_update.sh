@@ -13,7 +13,7 @@ NC='\033[0m'
 echo -e "${GREEN}--- Sensor SFC System Initialization ---${NC}"
 
 # Current version — used when renaming orphaned scripts from the OLD version
-CURRENT_VERSION="2"
+CURRENT_VERSION="3"
 
 # Manifest of scripts that belong to THIS version (at the project root)
 CURRENT_SCRIPTS="01_install_update.sh 02_check_hardware.sh 03_test_sensors.sh 04_start_service.sh 05_configure.sh test_wifi.sh"
@@ -139,6 +139,12 @@ fi
 
 # Write the current VERSION
 echo "$CURRENT_VERSION" > "$TARGET_PATH/VERSION"
+# BUILD = git commit of the bundle (sent in the heartbeat as <VERSION>+<BUILD>)
+if BUILD_SHA=$(sudo -u "$REAL_USER" git -C "$NEW_CODE_ROOT" rev-parse --short HEAD 2>/dev/null); then
+    echo "$BUILD_SHA" > "$TARGET_PATH/BUILD"
+else
+    rm -f "$TARGET_PATH/BUILD"
+fi
 
 if [ "$MODE" == "UPDATE" ]; then
     echo "Cleaning up old scripts from v${OLD_VERSION}..."
